@@ -18,7 +18,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from evolution.core.config import EvolutionConfig, get_hermes_agent_path
+from evolution.core.config import EvolutionConfig, get_hermes_agent_path, get_dspy_lm_kwargs, apply_runtime_env_overrides
 from evolution.core.dataset_builder import SyntheticDatasetBuilder, EvalDataset, GoldenDatasetLoader
 from evolution.core.fitness import skill_fitness_metric, LLMJudge, FitnessScore
 from evolution.core.constraints import ConstraintValidator
@@ -30,6 +30,11 @@ from evolution.skills.skill_module import (
 )
 
 console = Console()
+
+
+def gepa_skill_metric(gold, pred, trace=None, pred_name=None, pred_trace=None):
+    """Adapter for GEPA's current metric signature."""
+    return skill_fitness_metric(gold, pred, trace)
 
 
 def evolve(
@@ -105,7 +110,7 @@ def evolve(
     # ── 3. Validate constraints on baseline ─────────────────────────────
     console.print(f"\n[bold]Validating baseline constraints[/bold]")
     validator = ConstraintValidator(config)
-    baseline_constraints = validator.validate_all(skill["body"], "skill")
+    baseline_constraints = validator.validate_all(skill["raw"], "skill")
     all_pass = True
     for c in baseline_constraints:
         icon = "✓" if c.passed else "✗"
@@ -124,8 +129,11 @@ def evolve(
     console.print(f"  Eval model: {eval_model}")
 
     # Configure DSPy
-    lm = dspy.LM(eval_model)
-    dspy.configure(lm=lm)
+    runtime_kwargs = get_dspy_lm_kwargs()
+    apply_runtime_env_overrides(runtime_kwargs)
+    task_lm = dspy.LM(eval_model, **runtime_kwargs)
+    optimizer_lm = dspy.LM(optimizer_model, **runtime_kwargs)
+    dspy.configure(lm=task_lm)
 
     # Create the baseline skill module
     baseline_module = SkillModule(skill["body"])
@@ -141,8 +149,9 @@ def evolve(
 
     try:
         optimizer = dspy.GEPA(
-            metric=skill_fitness_metric,
-            max_steps=iterations,
+            metric=gepa_skill_metric,
+            reflection_lm=optimizer_lm,
+            max_metric_calls=max(10, iterations * max(1, len(trainset) + len(valset))),
         )
 
         optimized_module = optimizer.compile(
@@ -156,10 +165,14 @@ def evolve(
         optimizer = dspy.MIPROv2(
             metric=skill_fitness_metric,
             auto="light",
+            prompt_model=optimizer_lm,
+            task_model=task_lm,
         )
         optimized_module = optimizer.compile(
             baseline_module,
             trainset=trainset,
+            valset=valset,
+            minibatch=False,
         )
 
     elapsed = time.time() - start_time
@@ -172,7 +185,7 @@ def evolve(
 
     # ── 7. Validate evolved skill ───────────────────────────────────────
     console.print(f"\n[bold]Validating evolved skill[/bold]")
-    evolved_constraints = validator.validate_all(evolved_body, "skill", baseline_text=skill["body"])
+    evolved_constraints = validator.validate_all(evolved_full, "skill", baseline_text=skill["raw"])
     all_pass = True
     for c in evolved_constraints:
         icon = "✓" if c.passed else "✗"
@@ -199,7 +212,7 @@ def evolve(
     evolved_scores = []
     for ex in holdout_examples:
         # Score baseline
-        with dspy.context(lm=lm):
+        with dspy.context(lm=task_lm):
             baseline_pred = baseline_module(task_input=ex.task_input)
             baseline_score = skill_fitness_metric(ex, baseline_pred)
             baseline_scores.append(baseline_score)

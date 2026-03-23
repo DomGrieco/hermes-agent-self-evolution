@@ -1,9 +1,8 @@
 """Configuration and hermes-agent repo discovery."""
-
 import os
 from pathlib import Path
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Optional, Dict, Any
 
 
 @dataclass
@@ -70,3 +69,39 @@ def get_hermes_agent_path() -> Path:
         "Cannot find hermes-agent repo. Set HERMES_AGENT_REPO env var "
         "or ensure it exists at ~/.hermes/hermes-agent"
     )
+
+
+def get_dspy_lm_kwargs() -> Dict[str, Any]:
+    """Return optional LM kwargs from the current runtime environment.
+
+    DSPy/LiteLLM can use explicit api_key/base_url kwargs more reliably than
+    relying on provider-specific env var inference, especially for OpenRouter.
+    """
+    kwargs: Dict[str, Any] = {}
+    api_key = os.getenv("OPENAI_API_KEY", "").strip() or os.getenv("OPENROUTER_API_KEY", "").strip()
+    base_url = os.getenv("OPENAI_BASE_URL", "").strip() or os.getenv("OPENROUTER_BASE_URL", "").strip()
+    api_base = os.getenv("OPENAI_API_BASE", "").strip()
+    if api_key:
+        kwargs["api_key"] = api_key
+    if base_url:
+        kwargs["base_url"] = base_url
+    elif api_base:
+        kwargs["base_url"] = api_base
+    return kwargs
+
+
+def apply_runtime_env_overrides(kwargs: Dict[str, Any]) -> None:
+    """Mirror explicit LM kwargs into env vars for deeper DSPy/LiteLLM internals.
+
+    Some optimizers create nested LM usage paths that rely on env-based provider
+    discovery instead of preserving constructor kwargs. Setting both OpenAI and
+    OpenRouter variants makes runtime resolution more reliable.
+    """
+    api_key = str(kwargs.get("api_key", "") or "").strip()
+    base_url = str(kwargs.get("base_url", "") or "").strip()
+    if api_key:
+        os.environ["OPENAI_API_KEY"] = api_key
+        os.environ["OPENROUTER_API_KEY"] = api_key
+    if base_url:
+        os.environ["OPENAI_BASE_URL"] = base_url
+        os.environ["OPENROUTER_BASE_URL"] = base_url
